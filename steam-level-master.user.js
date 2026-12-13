@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Steam Level & Badge Master
 // @namespace    https://github.com/8w28tt/vq9378j5389469384v6jwwerkpko
-// @version      1.4.2
-// @description  Каталог самых дешёвых сетов карточек, закупка через Multi-Buy без подтверждений на телефоне и мгновенный крафт.
+// @version      1.4.3
+// @description  Каталог дешёвых сетов карточек, закупка через Steam Multi-Buy и быстрый крафт значков.
 // @author       oviot
 // @downloadURL  https://raw.githubusercontent.com/8w28tt/vq9378j5389469384v6jwwerkpko/main/steam-level-master.user.js
 // @updateURL    https://raw.githubusercontent.com/8w28tt/vq9378j5389469384v6jwwerkpko/main/steam-level-master.user.js
@@ -524,25 +524,28 @@
     let cachedSetsList = null;
     let cachedRates = null;
 
-    async function fetchCheapSets(currencyInfo) {
-        if (cachedSetsList && cachedRates) {
-            return processSets(cachedSetsList, cachedRates, currencyInfo);
-        }
-
-        try {
-            const storedSets = sessionStorage.getItem('slm_set_data');
-            const storedRates = sessionStorage.getItem('slm_currency_rates');
-            const storedTime = sessionStorage.getItem('slm_cache_time');
-            if (storedSets && storedRates && storedTime && (Date.now() - parseInt(storedTime, 10) < 3600000)) {
-                cachedSetsList = JSON.parse(storedSets);
-                cachedRates = JSON.parse(storedRates);
+    async function fetchCheapSets(currencyInfo, forceRefresh = false) {
+        if (!forceRefresh) {
+            if (cachedSetsList && cachedRates) {
                 return processSets(cachedSetsList, cachedRates, currencyInfo);
             }
-        } catch (e) {}
 
+            try {
+                const storedSets = sessionStorage.getItem('slm_set_data');
+                const storedRates = sessionStorage.getItem('slm_currency_rates');
+                const storedTime = sessionStorage.getItem('slm_cache_time');
+                if (storedSets && storedRates && storedTime && (Date.now() - parseInt(storedTime, 10) < 3600000)) {
+                    cachedSetsList = JSON.parse(storedSets);
+                    cachedRates = JSON.parse(storedRates);
+                    return processSets(cachedSetsList, cachedRates, currencyInfo);
+                }
+            } catch (e) {}
+        }
+
+        const cacheBust = forceRefresh ? `?refresh=${Date.now()}` : '';
         const [setData, rateData] = await Promise.all([
-            requestJson('https://cdn.steam.tools/data/set_data.json').catch(() => null),
-            requestJson('https://cdn.steam.tools/data/currency.json').catch(() => null)
+            requestJson(`https://cdn.steam.tools/data/set_data.json${cacheBust}`).catch(() => null),
+            requestJson(`https://cdn.steam.tools/data/currency.json${cacheBust}`).catch(() => null)
         ]);
 
         if (setData && Array.isArray(setData.sets)) {
@@ -556,6 +559,10 @@
             return processSets(cachedSetsList, cachedRates, currencyInfo);
         }
 
+        if (forceRefresh && cachedSetsList && cachedRates) {
+            showToast('Не удалось обновить цены. Показан предыдущий каталог.', 'info');
+            return processSets(cachedSetsList, cachedRates, currencyInfo);
+        }
         return getFallbackSets(currencyInfo);
     }
 
@@ -621,10 +628,10 @@
     }
 
     // =========================================================================
-    // ОФИЦИАЛЬНЫЙ STEAM MULTI-BUY (БЕЗ ПОДТВЕРЖДЕНИЙ НА ТЕЛЕФОНЕ)
+    // ОФИЦИАЛЬНЫЙ STEAM MULTI-BUY
     // =========================================================================
     function openMultiBuyPage(appid, cardsToBuy, targetLevel = 1) {
-        if (!cardsToBuy || cardsToBuy.length === 0) return;
+        if (!cardsToBuy || cardsToBuy.length === 0 || cardsToBuy.some(card => !card.marketHashName)) return;
 
         // Сохраняем план покупки в sessionStorage для автоматизации на странице Multi-Buy
         const plan = {
@@ -646,7 +653,7 @@
         const itemParams = cardsToBuy.map(c => `items[]=${encodeURIComponent(c.marketHashName)}`).join('&');
         const url = `https://steamcommunity.com/market/multibuy?appid=753&${itemParams}`;
 
-        showToast('🚀 Открываем официальный Multi-Buy Steam (без подтверждений на телефоне)...', 'info');
+        showToast('🚀 Открываем официальный Multi-Buy Steam...', 'info');
         const win = window.open(url, '_blank');
         if (!win) {
             window.location.href = url;
@@ -656,34 +663,27 @@
     async function resolveAndOpenMultiBuy(appid, cardsToBuy, targetLevel = 1) {
         if (!cardsToBuy || cardsToBuy.length === 0) return;
 
-        // Если у какой-то карты нет ссылки на маркет (например, карта уже есть в инвентаре для уровня > 1)
-        // или если hashName составлен вслепую (русское имя), уточняем через официальный список маркета
-        const needsResolve = cardsToBuy.some(c => !c.marketHashName || c.marketHashName === `${appid}-${c.name}`);
-        if (needsResolve) {
-            try {
-                showToast('⏳ Уточняем точные названия карточек на ТП...', 'info');
-                const currencyInfo = getCurrencyInfo();
-                const marketItems = await fetchGameMarketItems(appid, currencyInfo.currency);
-                if (marketItems && marketItems.length > 0) {
-                    cardsToBuy.forEach((card, idx) => {
-                        const matched = matchCardWithMarket(card, marketItems, idx, cardsToBuy.length);
-                        if (matched && matched.hash_name) {
-                            card.marketHashName = matched.hash_name;
-                        }
-                    });
-                }
-            } catch (e) {
-                console.warn('[SLM] Ошибка авто-уточнения карточек', e);
+        const cards = cardsToBuy.map(card => ({ ...card }));
+        if (cards.some(card => !card.marketHashName)) {
+            showToast('⏳ Сверяем карточки с Торговой площадкой...', 'info');
+            const marketItems = await fetchGameMarketItems(appid);
+            for (const card of cards) {
+                if (card.marketHashName) continue;
+                const match = matchCardWithMarket(card, marketItems, appid);
+                if (match) card.marketHashName = match.hash_name;
             }
         }
 
-        openMultiBuyPage(appid, cardsToBuy, targetLevel);
+        if (cards.some(card => !card.marketHashName)) {
+            showToast('Не удалось точно определить все карточки. Multi-Buy не открыт.', 'error');
+            return;
+        }
+        openMultiBuyPage(appid, cards, targetLevel);
     }
 
     async function openDirectBadgePurchaseModal(appid, targetLevel = 1) {
-        const currencyInfo = getCurrencyInfo();
         showToast(`⏳ Загружаем карточки игры #${appid} с маркета...`, 'info');
-        const marketItems = await fetchGameMarketItems(appid, currencyInfo.currency);
+        const marketItems = (await fetchGameMarketItems(appid)).filter(item => item.hash_name?.startsWith(`${appid}-`));
         if (!marketItems || marketItems.length === 0) {
             showToast(`Не удалось найти карточки для AppID #${appid}`, 'error');
             return;
@@ -762,11 +762,9 @@
         panel.innerHTML = `
             <div class="slm-title">
                 <span>🚀 Steam Level Master — Официальный Multi-Buy</span>
-                <span style="font-size: 13px; color: #a4d007;">🛡️ Мобильные подтверждения НЕ требуются</span>
             </div>
             <div style="font-size: 13px; margin: 10px 0; color: #c6d4df; line-height: 1.5;">
-                Вы находитесь на официальной странице пакетного заказа Steam. Все выбранные карточки будут закуплены одновременно 
-                <b>без необходимости подтверждать каждую позицию в приложении на телефоне</b>.
+                Проверьте карточки, количество и итоговую цену в форме Steam перед размещением заказа.
             </div>
             <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px;">
                 <button class="slm-btn slm-btn-green" id="slm-mb-btn-order" style="font-weight: bold; padding: 8px 18px; font-size: 14px;">
@@ -860,7 +858,7 @@
                 const msg = panel.querySelector('#slm-mb-message');
                 if (msg) {
                     msg.style.display = 'block';
-                    msg.innerHTML = '<b style="color:#a4d007;">Заказ размещен!</b> После завершения покупок вернитесь к значку для быстрой ковки.';
+                    msg.textContent = 'Команда передана форме Steam. Проверьте результат в интерфейсе Steam.';
                 }
             } else {
                 showToast('Нажмите зелёную кнопку «Разместить заказ» внизу таблицы Steam', 'info');
@@ -998,10 +996,16 @@
             const marketLink = cardEl.querySelector('a[href*="/market/listings/753/"]');
             let marketHashName = '';
             if (marketLink) {
-                const urlParts = marketLink.href.split('/market/listings/753/');
-                if (urlParts[1]) marketHashName = decodeURIComponent(urlParts[1]);
-            } else {
-                marketHashName = `${appid}-${cardName}`;
+                const listing = new URL(marketLink.href);
+                const prefix = '/market/listings/753/';
+                if (listing.hostname === 'steamcommunity.com' && listing.pathname.startsWith(prefix)) {
+                    try {
+                        const hashName = decodeURIComponent(listing.pathname.slice(prefix.length));
+                        if (hashName.startsWith(`${appid}-`)) marketHashName = hashName;
+                    } catch (err) {
+                        console.warn('[SLM] Не удалось прочитать ссылку на карточку', err);
+                    }
+                }
             }
 
             cardsData.push({
@@ -1072,7 +1076,7 @@
 
             <div style="display: flex; gap: 10px; flex-wrap: wrap;">
                 <button class="slm-btn slm-btn-green" id="slm-btn-buy-multibuy" style="font-weight: bold; background: linear-gradient(90deg, #a4d007 0%, #799905 100%); color: #fff;">
-                    🛒 Купить через Multi-Buy (без подтверждений на телефоне)
+                    🛒 Купить через Multi-Buy
                 </button>
                 <button class="slm-btn slm-btn-secondary" id="slm-btn-check-prices">
                     🔍 Проверить цены со стаканом (ручной режим)
@@ -1269,8 +1273,8 @@
                     </div>
                     <div style="display:flex; gap:10px; align-items:center;">
                         <button class="slm-btn slm-btn-secondary" id="slm-btn-cancel">Отмена</button>
-                        <button class="slm-btn slm-btn-green" id="slm-btn-modal-multibuy" style="font-weight:bold; background: linear-gradient(90deg, #a4d007 0%, #799905 100%);">
-                            🚀 Multi-Buy (0 подтверждений)
+                        <button class="slm-btn slm-btn-green" id="slm-btn-modal-multibuy" disabled style="font-weight:bold; background: linear-gradient(90deg, #a4d007 0%, #799905 100%);">
+                            🚀 Multi-Buy
                         </button>
                         <button class="slm-btn slm-btn-secondary" id="slm-btn-execute-orders" disabled title="Прямое выставление ордеров через API (может потребовать подтверждение в Steam Mobile)">
                             🛒 Выставить ордеры API
@@ -1286,31 +1290,21 @@
         modalBackdrop.querySelector('#slm-modal-close').onclick = closeModal;
         modalBackdrop.querySelector('#slm-btn-cancel').onclick = closeModal;
 
+        const marketResults = [];
         const modalMbBtn = modalBackdrop.querySelector('#slm-btn-modal-multibuy');
-        if (modalMbBtn) {
-            modalMbBtn.onclick = () => {
-                const selectedItems = (typeof marketResults !== 'undefined' && Array.isArray(marketResults))
-                    ? marketResults.filter(r => r.selected)
-                    : [];
-                const cardsForMb = (selectedItems.length > 0
-                    ? selectedItems.map(r => ({
-                        marketHashName: r.card.marketHashName,
-                        name: r.card.name,
-                        needed: r.card.needed
-                      }))
-                    : cardsToBuy.filter(c => (c.needed || 0) > 0));
+        const orderBtn = modalBackdrop.querySelector('#slm-btn-execute-orders');
+        const selectAll = modalBackdrop.querySelector('#slm-select-all');
+        let placingOrders = false;
+        modalMbBtn.onclick = () => {
+            const cardsForMb = marketResults.filter(row => row.selected).map(row => row.card);
+            if (cardsForMb.length === 0) return;
 
-                if (cardsForMb.length === 0) {
-                    showToast('Не выбрано ни одной карты для покупки!', 'error');
-                    return;
-                }
-                closeModal();
-                openMultiBuyPage(appid, cardsForMb, targetLevel);
-            };
-        }
+            closeModal();
+            openMultiBuyPage(appid, cardsForMb, targetLevel);
+        };
 
-        // ШАГ 1: Запрашиваем все карточки игры через официальный поиск ТП
-        const marketItemsList = await fetchGameMarketItems(appid, currency);
+        const cards = cardsToBuy.map(card => ({ ...card }));
+        const marketItemsList = await fetchGameMarketItems(appid);
 
         // Уточняем валюту напрямую из первого полученного ценника маркета (100% точность)
         if (marketItemsList && marketItemsList.length > 0 && marketItemsList[0].sell_price_text) {
@@ -1322,48 +1316,55 @@
             }
         }
 
-        // ШАГ 2: Сопоставляем карточки и получаем глубину стакана
-        const marketResults = [];
+        const loading = modalBackdrop.querySelector('#slm-loading-prices');
         let index = 0;
 
-        for (const card of cardsToBuy) {
+        for (const card of cards) {
+            if (!modalBackdrop.isConnected) return;
             index++;
-            document.getElementById('slm-loading-prices').innerText = 
-                `⏳ Проверяем рынок: [${index}/${cardsToBuy.length}] "${card.name}"...`;
-            
-            // Ищем карту в результатах маркета
-            const matchedMarketItem = matchCardWithMarket(card, marketItemsList, index - 1, cardsToBuy.length);
-            
-            if (matchedMarketItem && matchedMarketItem.hash_name) {
-                card.marketHashName = matchedMarketItem.hash_name;
+            loading.textContent = `⏳ Проверяем рынок: [${index}/${cards.length}] "${card.name}"...`;
+
+            const marketItem = matchCardWithMarket(card, marketItemsList, appid);
+            if (!card.marketHashName && marketItem) {
+                card.marketHashName = marketItem.hash_name;
             }
 
-            const basePrice = matchedMarketItem ? (matchedMarketItem.sell_price || 100) : 100;
-            const basePriceText = matchedMarketItem ? (matchedMarketItem.sell_price_text || formatMoney(basePrice, currencyInfo)) : formatMoney(basePrice, currencyInfo);
+            if (!card.marketHashName) {
+                marketResults.push({ card, selected: false });
+                continue;
+            }
 
+            const basePrice = marketItem?.sell_price || 100;
+            const basePriceText = marketItem?.sell_price_text || formatMoney(basePrice, currencyInfo);
             const priceData = await fetchCardMarketDepth(card.marketHashName, card.needed, currencyInfo, basePrice, basePriceText);
-            
-            marketResults.push({
-                card,
-                ...priceData,
-                selected: true
-            });
 
+            marketResults.push({ card, ...priceData, selected: true });
             await sleep(300);
         }
 
-        document.getElementById('slm-loading-prices').style.display = 'none';
-        document.getElementById('slm-prices-table-container').style.display = 'block';
-        document.getElementById('slm-btn-execute-orders').disabled = false;
+        if (!modalBackdrop.isConnected) return;
+        loading.style.display = 'none';
+        modalBackdrop.querySelector('#slm-prices-table-container').style.display = 'block';
 
         function renderTableRows() {
-            const tbody = document.getElementById('slm-prices-table-body');
+            const tbody = modalBackdrop.querySelector('#slm-prices-table-body');
             const strategy = document.querySelector('input[name="slm-buy-strategy"]:checked').value;
             tbody.innerHTML = '';
 
             let grandTotalCents = 0;
 
             marketResults.forEach((res, i) => {
+                if (!res.card.marketHashName) {
+                    const row = tbody.insertRow();
+                    row.insertCell();
+                    row.insertCell().textContent = res.card.name;
+                    row.insertCell().textContent = `${res.card.needed} шт.`;
+                    const status = row.insertCell();
+                    status.colSpan = 3;
+                    status.textContent = 'Точное совпадение не найдено';
+                    return;
+                }
+
                 const unitPrice = strategy === 'instant' ? res.instantUnitPrice : res.minUnitPrice;
                 const totalCents = unitPrice * res.card.needed;
                 if (res.selected) grandTotalCents += totalCents;
@@ -1382,7 +1383,14 @@
                 tbody.appendChild(tr);
             });
 
-            document.getElementById('slm-total-price').innerText = formatMoney(grandTotalCents, currencyInfo);
+            const availableCount = marketResults.filter(row => row.card.marketHashName).length;
+            const selectedCount = marketResults.filter(row => row.selected).length;
+            selectAll.disabled = availableCount === 0;
+            selectAll.checked = availableCount > 0 && selectedCount === availableCount;
+            selectAll.indeterminate = selectedCount > 0 && selectedCount < availableCount;
+            orderBtn.disabled = placingOrders || selectedCount === 0;
+            modalMbBtn.disabled = placingOrders || selectedCount === 0;
+            modalBackdrop.querySelector('#slm-total-price').innerText = formatMoney(grandTotalCents, currencyInfo);
 
             // Чекбоксы
             tbody.querySelectorAll('.slm-card-check').forEach(chk => {
@@ -1398,8 +1406,10 @@
             r.onchange = renderTableRows;
         });
 
-        modalBackdrop.querySelector('#slm-select-all').onchange = (e) => {
-            marketResults.forEach(r => r.selected = e.target.checked);
+        selectAll.onchange = (e) => {
+            marketResults.forEach(row => {
+                row.selected = Boolean(row.card.marketHashName) && e.target.checked;
+            });
             renderTableRows();
         };
 
@@ -1415,7 +1425,9 @@
             }
 
             const btn = document.getElementById('slm-btn-execute-orders');
+            placingOrders = true;
             btn.disabled = true;
+            modalMbBtn.disabled = true;
 
             let successCount = 0;
             let needsConfirmationCount = 0;
@@ -1492,7 +1504,7 @@
     // =========================================================================
     // API: Поиск всех карточек игры на маркете (1 запрос для всего набора)
     // =========================================================================
-    async function fetchGameMarketItems(appid, currency) {
+    async function fetchGameMarketItems(appid) {
         const url = `https://steamcommunity.com/market/search/render/?query=&start=0&count=100&search_descriptions=0&appid=753&category_753_Game[]=tag_app_${appid}&category_753_cardborder[]=tag_cardborder_0&category_753_item_class[]=tag_item_class_2&norender=1`;
         try {
             const data = await requestJson(url);
@@ -1505,29 +1517,21 @@
         return [];
     }
 
-    function matchCardWithMarket(card, marketList, index, totalNeeded) {
-        if (!marketList || marketList.length === 0) return null;
-
-        const cardNameClean = card.name.toLowerCase().trim();
-
-        // 1. Прямое совпадение по имени
-        let match = marketList.find(m => m.name && m.name.toLowerCase().trim() === cardNameClean);
-        if (match) return match;
-
-        // 2. Проверка, оканчивается ли hash_name на cardName
-        match = marketList.find(m => m.hash_name && m.hash_name.toLowerCase().endsWith('-' + cardNameClean));
-        if (match) return match;
-
-        // 3. Частичное совпадение
-        match = marketList.find(m => (m.name && m.name.toLowerCase().includes(cardNameClean)) || (m.hash_name && m.hash_name.toLowerCase().includes(cardNameClean)));
-        if (match) return match;
-
-        // 4. Позиционное соответствие
-        if (marketList[index]) {
-            return marketList[index];
+    function matchCardWithMarket(card, marketList, appid) {
+        if (card.marketHashName) {
+            return marketList.find(item => item.hash_name === card.marketHashName);
         }
 
-        return marketList[0];
+        const cardName = card.name.trim().toLowerCase();
+        if (!cardName) return null;
+
+        const prefix = `${appid}-`;
+        const matches = marketList.filter(item => {
+            if (!item.hash_name?.startsWith(prefix)) return false;
+            return item.name?.trim().toLowerCase() === cardName ||
+                item.hash_name.slice(prefix.length).trim().toLowerCase() === cardName;
+        });
+        return matches.length === 1 ? matches[0] : null;
     }
 
     // =========================================================================
@@ -1800,7 +1804,7 @@
                         await sleep(700);
                     }
                 } else {
-                    lastError = data.message || data.error || (data.success ? `Код: ${data.success}` : 'Недостаточно карточек для следующего уровня');
+                    lastError = data?.message || data?.error || (data?.success ? `Код: ${data.success}` : 'Steam не подтвердил крафт следующего уровня');
                     break;
                 }
             } catch (e) {
@@ -1810,7 +1814,9 @@
         }
 
         if (successCount > 0) {
-            if (successCount === 1) {
+            if (lastError) {
+                showToast(`Скрафчено уровней: ${successCount}. Крафт остановлен: ${lastError}`, 'info');
+            } else if (successCount === 1) {
                 showToast(`🎉 Значок успешно скрафчен! Уровень повышен!`, 'success');
             } else {
                 showToast(`🎉 Успешно сковано ${successCount} значков подряд! Перезагрузка страницы...`, 'success');
@@ -1856,6 +1862,7 @@
         // 2. Считываем значки пользователя и их текущие уровни
         const userBadgeLevels = new Map();
         const readyBadges = [];
+        let massCraftRunning = false;
 
         function isBadgeRowReadyToCraft(row, currentLvl = 0) {
             if (!row) return false;
@@ -1985,7 +1992,7 @@
                             e.stopPropagation();
                             craftBtn.disabled = true;
                             craftBtn.innerText = '⏳ Крафт...';
-                            const ok = await turboCraftBadge(appid);
+                            const ok = await turboCraftBadge(appid, 0, 5 - lvl);
                             if (!ok) {
                                 craftBtn.disabled = false;
                                 craftBtn.innerText = '⚡ Быстрый крафт';
@@ -2125,7 +2132,7 @@
                     <button class="slm-btn slm-btn-green" id="slm-mass-craft-btn" ${readyBadges.length > 0 ? '' : 'disabled'}>
                         ⚡ Скрафтить ВСЕ готовые значки пачкой (${readyBadges.length})
                     </button>
-                    <div id="slm-mass-craft-progress" style="margin-top: 14px; display: none; font-size: 13px; color: #66c0f4;"></div>
+                    <div id="slm-mass-craft-progress" style="margin-top: 14px; display: none; font-size: 13px; color: #66c0f4; white-space: pre-line;"></div>
                 </div>
             </div>
         `;
@@ -2144,6 +2151,8 @@
             catalog: bar.querySelector('#slm-pane-catalog'),
             craft: bar.querySelector('#slm-pane-craft')
         };
+        const tableWrap = bar.querySelector('#slm-catalog-table-wrap');
+        const refreshBtn = bar.querySelector('#slm-catalog-refresh-btn');
 
         function switchTab(tabKey) {
             tabBtns.forEach(b => b.classList.toggle('active', b.dataset.tab === tabKey));
@@ -2164,27 +2173,23 @@
 
         // --- ЛОГИКА КАТАЛОГА ДЕШЕВЫХ СЕТОВ ---
         async function loadCatalogData(forceRefresh = false) {
+            if (refreshBtn.disabled) return;
+            refreshBtn.disabled = true;
             const loader = bar.querySelector('#slm-catalog-loader');
-            const tableWrap = bar.querySelector('#slm-catalog-table-wrap');
             const pagination = bar.querySelector('#slm-catalog-pagination');
 
             loader.style.display = 'block';
             tableWrap.style.display = 'none';
             pagination.style.display = 'none';
 
-            if (forceRefresh) {
-                try {
-                    sessionStorage.removeItem('slm_set_data');
-                    sessionStorage.removeItem('slm_currency_rates');
-                } catch (e) {}
-            }
-
             try {
-                allLoadedSets = await fetchCheapSets(currencyInfo);
+                allLoadedSets = await fetchCheapSets(currencyInfo, forceRefresh);
                 applyCatalogFilters();
             } catch (err) {
                 console.error('[SLM] Ошибка загрузки каталога', err);
                 loader.innerHTML = `<span style="color:#e74c3c;">Не удалось загрузить цены маркета. Попробуйте еще раз.</span>`;
+            } finally {
+                refreshBtn.disabled = false;
             }
         }
 
@@ -2214,7 +2219,6 @@
 
         function renderCatalogTable() {
             const loader = bar.querySelector('#slm-catalog-loader');
-            const tableWrap = bar.querySelector('#slm-catalog-table-wrap');
             const pagination = bar.querySelector('#slm-catalog-pagination');
             const tbody = bar.querySelector('#slm-catalog-tbody');
             const pageText = bar.querySelector('#slm-page-text');
@@ -2250,7 +2254,7 @@
 
                 const buyBtnHtml = userLvl >= 5
                     ? `<button class="slm-btn slm-btn-secondary" disabled style="padding:4px 8px; font-size:11px; opacity:0.6; cursor:default;" title="Значок уже максимального уровня (5/5)">✓ Макс. ур.</button>`
-                    : `<button class="slm-btn slm-btn-green slm-buy-direct-btn" data-appid="${item.appid}" style="padding:4px 8px; font-size:11px;" title="Купить через официальный Multi-Buy без подтверждений на телефоне">🛒 Multi-Buy</button>`;
+                    : `<button class="slm-btn slm-btn-green slm-buy-direct-btn" data-appid="${item.appid}" style="padding:4px 8px; font-size:11px;" title="Купить через официальный Multi-Buy">🛒 Multi-Buy</button>`;
 
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
@@ -2304,13 +2308,10 @@
         bar.querySelector('#slm-catalog-search').addEventListener('input', applyCatalogFilters);
         bar.querySelector('#slm-catalog-hide-done').addEventListener('change', applyCatalogFilters);
         bar.querySelector('#slm-catalog-only-5').addEventListener('change', applyCatalogFilters);
-        bar.querySelector('#slm-catalog-refresh-btn').addEventListener('click', () => loadCatalogData(true));
+        refreshBtn.addEventListener('click', () => loadCatalogData(true));
 
-        // Фоновая предварительная подгрузка цен и остальных страниц значков
+        // Фоновая подгрузка остальных страниц значков
         setTimeout(() => {
-            fetchCheapSets(currencyInfo).then(sets => {
-                allLoadedSets = sets;
-            }).catch(() => {});
             fetchOtherBadgesPages().catch(() => {});
         }, 500);
 
@@ -2326,7 +2327,7 @@
             }
             const massBtn = bar.querySelector('#slm-mass-craft-btn');
             if (massBtn) {
-                massBtn.disabled = (readyBadges.length === 0);
+                massBtn.disabled = massCraftRunning || readyBadges.length === 0;
                 massBtn.innerText = `⚡ Скрафтить ВСЕ готовые значки пачкой (${readyBadges.length})`;
             }
         }
@@ -2334,45 +2335,49 @@
         const massBtn = bar.querySelector('#slm-mass-craft-btn');
         if (massBtn) {
             massBtn.onclick = async () => {
-                if (readyBadges.length === 0) {
+                if (massCraftRunning) return;
+                const craftPlan = readyBadges.map(({ appid }) => ({
+                    appid,
+                    maxCrafts: 5 - (userBadgeLevels.get(appid) || 0)
+                })).filter(item => item.maxCrafts > 0);
+                if (craftPlan.length === 0) {
                     showToast('На странице нет готовых к крафту значков', 'info');
                     return;
                 }
 
-                if (!confirm(`Вы уверены, что хотите мгновенно скрафтить все доступные значки (${readyBadges.length} шт.)?`)) {
+                if (!confirm(`Вы уверены, что хотите мгновенно скрафтить все доступные значки (${craftPlan.length} шт.)?`)) {
                     return;
                 }
 
+                massCraftRunning = true;
                 massBtn.disabled = true;
                 const progress = bar.querySelector('#slm-mass-craft-progress');
                 if (progress) progress.style.display = 'block';
 
                 let successCount = 0;
-                let failCount = 0;
+                const stopped = [];
                 let count = 0;
 
-                for (const item of readyBadges) {
+                for (const item of craftPlan) {
                     count++;
-                    if (progress) progress.innerText = `⏳ Крафтим [${count}/${readyBadges.length}] AppID: ${item.appid}...`;
-                    const res = await turboCraftBadgeSilent(item.appid);
-                    if (res.success) {
-                        successCount += (res.count || 1);
-                    } else {
-                        failCount++;
-                        console.warn(`[SLM] Не удалось сковать значок AppID ${item.appid}:`, res.message);
+                    if (progress) progress.innerText = `⏳ Крафтим [${count}/${craftPlan.length}] AppID: ${item.appid}...`;
+                    const result = await turboCraftBadgeSilent(item.appid, 0, item.maxCrafts);
+                    successCount += result.count;
+                    if (result.message) {
+                        stopped.push(`AppID ${item.appid}: ${result.message}`);
                     }
                     await sleep(600);
                 }
 
-                if (successCount > 0 && failCount === 0) {
-                    if (progress) progress.innerHTML = `<b style="color: #a4d007;">🎉 Все значки (всего ${successCount} уровней) успешно скрафчены! Перезагрузка страницы...</b>`;
-                    setTimeout(() => window.location.reload(), 1500);
-                } else if (successCount > 0 && failCount > 0) {
-                    if (progress) progress.innerHTML = `<b style="color: #66c0f4;">Скрафчено уровней: ${successCount}, Ошибок: ${failCount}. Перезагрузка страницы...</b>`;
+                const summary = [`Скрафчено уровней: ${successCount}.`, ...stopped];
+                if (successCount > 0) summary.push('Перезагрузка страницы...');
+                if (progress) progress.textContent = summary.join('\n');
+
+                if (successCount > 0) {
                     setTimeout(() => window.location.reload(), 2000);
                 } else {
-                    if (progress) progress.innerHTML = `<b style="color: #ff4d4d;">❌ Не удалось скрафтить значки (Ошибок: ${failCount}). Проверьте наличие карт и консоль браузера (F12).</b>`;
-                    massBtn.disabled = false;
+                    massCraftRunning = false;
+                    updateCraftTabUI();
                 }
             };
         }
@@ -2383,7 +2388,7 @@
     async function turboCraftBadgeSilent(appid, borderColor = 0, maxCrafts = 5) {
         const sessionid = getSessionID();
         const profileUrl = getSteamProfileUrl();
-        if (!sessionid) return { success: false, message: 'Не найден SessionID Steam' };
+        if (!sessionid) return { count: 0, message: 'Не найден SessionID Steam' };
 
         let successCount = 0;
         let lastError = null;
@@ -2397,7 +2402,7 @@
                         await sleep(700);
                     }
                 } else {
-                    lastError = data.message || data.error || (data.success ? `Код: ${data.success}` : 'Закончились карточки');
+                    lastError = data?.message || data?.error || (data?.success ? `Код: ${data.success}` : 'Steam не подтвердил крафт следующего уровня');
                     break;
                 }
             } catch (e) {
@@ -2406,11 +2411,7 @@
             }
         }
 
-        if (successCount > 0) {
-            return { success: true, count: successCount };
-        } else {
-            return { success: false, message: lastError || 'Ошибка крафта' };
-        }
+        return { count: successCount, message: lastError };
     }
 
 })();
